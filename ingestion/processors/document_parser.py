@@ -13,6 +13,7 @@ Preserves reading order and captures:
 - Figures
 """
 
+import re
 import sys
 
 # Reconfigure stdout/stderr to UTF-8 on Windows

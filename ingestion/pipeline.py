@@ -24,7 +24,7 @@ from ingestion.processors.document_builder import DocumentBuilder
 from ingestion.processors.spatial_layout_engine import SpatialLayoutEngine
 from ingestion.processors.page_classifier import PageLayoutClassifier, PageType
 from ingestion.processors.page_validator import PageValidator
-from ingestion.models.document_schema import Paragraph
+from ingestion.models.document_schema import Document, Page, Paragraph
 
 
 class IngestionPipeline:
@@ -116,17 +116,29 @@ class IngestionPipeline:
             try:
 
                 # ------------------------------
-                # Docling
+                # Docling (with PyMuPDF fallback on memory/conversion errors)
                 # ------------------------------
-                docling_doc = self.docling.extract(temp_pdf)
-
-                # ------------------------------
-                # Parse
-                # ------------------------------
-                document = self.parser.parse(
-                    docling_doc,
-                    pdf_path.name
-                )
+                docling_doc = None
+                try:
+                    docling_doc = self.docling.extract(temp_pdf)
+                    document = self.parser.parse(
+                        docling_doc,
+                        pdf_path.name
+                    )
+                except Exception as e:
+                    print(f"[WARNING] Docling failed on {temp_pdf.name} ({e}). Falling back to PyMuPDF + OCR.")
+                    fallback_pdf = fitz.open(temp_pdf)
+                    fallback_pages = []
+                    for p_idx in range(len(fallback_pdf)):
+                        raw_txt = fallback_pdf[p_idx].get_text("text") or ""
+                        paras = [
+                            Paragraph(text=line.strip(), heading_level=0, source="pymupdf_fallback")
+                            for line in raw_txt.splitlines() if line.strip()
+                        ]
+                        title = paras[0].text if paras else ""
+                        fallback_pages.append(Page(page_number=p_idx + 1, title=title, paragraphs=paras))
+                    fallback_pdf.close()
+                    document = Document(filename=pdf_path.name, pages=fallback_pages)
 
                 # ------------------------------
                 # Tables
@@ -147,9 +159,13 @@ class IngestionPipeline:
                         spatial_page = self.spatial.process_page(pdf_doc[page_idx], page_idx + 1)
                         has_spatial_table = any(t.source.startswith("spatial_") for t in spatial_page.tables)
                         has_card_sections = any(p.heading_level == 3 for p in spatial_page.paragraphs)
-                        if page_type == PageType.STRUCTURED_2D_CANVAS or has_spatial_table or has_card_sections:
+                        doc_words = sum(len(p.text.split()) for p in document.pages[page_idx].paragraphs)
+                        spatial_words = sum(len(p.text.split()) for p in spatial_page.paragraphs)
+                        if (page_type == PageType.STRUCTURED_2D_CANVAS or has_spatial_table or has_card_sections) and (
+                            doc_words == 0 or spatial_words >= doc_words * 0.7
+                        ):
                             document.pages[page_idx] = spatial_page
-                            if has_spatial_table:
+                            if has_spatial_table and not batch_tables.get(page_idx + 1):
                                 batch_tables[page_idx + 1] = []
 
                 for page_no, tables in batch_tables.items():
@@ -159,15 +175,16 @@ class IngestionPipeline:
                 # ------------------------------
                 # Figures (Keep ALL with text)
                 # ------------------------------
-                batch_figures = self.figures.process(
-                    temp_pdf,
-                    docling_doc
-                )
+                if docling_doc is not None:
+                    batch_figures = self.figures.process(
+                        temp_pdf,
+                        docling_doc
+                    )
 
-                for fig in batch_figures:
-                    fig.page_number += start
+                    for fig in batch_figures:
+                        fig.page_number += start
 
-                recovered_figures.extend(batch_figures)
+                    recovered_figures.extend(batch_figures)
 
                 # ------------------------------
                 # Fallback OCR for sparse/visual slides
@@ -252,6 +269,16 @@ class IngestionPipeline:
                 document.pages[page_idx], recall = self.validator.validate_page(
                     orig_doc[page_idx], page
                 )
+                if recall < 0.70:
+                    raw_text = orig_doc[page_idx].get_text("text") or ""
+                    existing = {p.text.strip().lower() for p in document.pages[page_idx].paragraphs}
+                    for line in raw_text.splitlines():
+                        line_clean = line.strip()
+                        if line_clean and line_clean.lower() not in existing:
+                            existing.add(line_clean.lower())
+                            document.pages[page_idx].paragraphs.append(
+                                Paragraph(text=line_clean, heading_level=0, source="pymupdf_recall_recovery")
+                            )
         orig_doc.close()
 
         output_file = self.builder.build(

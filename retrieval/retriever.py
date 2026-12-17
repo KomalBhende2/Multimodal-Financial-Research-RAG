@@ -8,9 +8,7 @@ import math
 import json
 import psycopg2
 import numpy as np
-from sentence_transformers import SentenceTransformer, CrossEncoder
 import gc
-import torch
 from config import (
     EMBEDDING_MODEL, RERANKER_MODEL,
     VECTOR_WEIGHT, LEXICAL_WEIGHT,
@@ -22,6 +20,9 @@ from config import (
 from models.evidence import Evidence
 import re
 import os
+from dotenv import load_dotenv
+
+load_dotenv()
 
 FINANCIAL_SYNONYMS = {
     "outsourcing": ["job work", "sub-contracting", "subcontracting", "third-party processing"],
@@ -79,8 +80,47 @@ Return only a comma-separated list of synonym words. Do not output anything else
 class Retriever:
 
     def __init__(self):
-        self.db_url = "postgresql://postgres:postgre123@127.0.0.1:5432/findoctest"
+        self.db_url = os.environ.get(
+            "DATABASE_URL",
+            "postgresql://postgres:password@127.0.0.1:5432/findoctest"
+        )
         self.last_query_diagnostics = {}
+        self._embedding_model = None
+        self._reranker_model = None
+
+    def _get_embedding_model(self):
+        if self._reranker_model is not None:
+            del self._reranker_model
+            self._reranker_model = None
+            gc.collect()
+        if self._embedding_model is None:
+            from sentence_transformers import SentenceTransformer
+            print("Loading Embedding Model...")
+            self._embedding_model = SentenceTransformer(EMBEDDING_MODEL, local_files_only=True)
+        return self._embedding_model
+
+    def _get_reranker_model(self):
+        if self._embedding_model is not None:
+            del self._embedding_model
+            self._embedding_model = None
+            gc.collect()
+        if self._reranker_model is None:
+            from sentence_transformers import CrossEncoder
+            print(f"Loading CrossEncoder {RERANKER_MODEL}...")
+            self._reranker_model = CrossEncoder(RERANKER_MODEL)
+        return self._reranker_model
+
+    @staticmethod
+    def _normalize_content_type(payload: dict, text_body: str = "") -> str:
+        """Map chunk metadata to one of: table, chart, ocr, text."""
+        raw = str(payload.get("chunk_type") or payload.get("source_type") or "").lower()
+        if "ocr" in raw or "ocr" in str(payload.get("page_type") or "").lower() or "full_page_ocr" in text_body.lower():
+            return "ocr"
+        if "chart" in raw or payload.get("has_chart"):
+            return "chart"
+        if "table" in raw or "kpi" in raw or payload.get("has_table"):
+            return "table"
+        return "text"
 
     def execute_hybrid_query(self, query: str, company_id: str, query_embedding: list, limit: int = None) -> list:
         """
@@ -544,7 +584,149 @@ class Retriever:
             
         return requested
 
-    def search(self, query: str, top_k: int = 20, initial_fetch: int = 80, threshold: float = 0.50, company_id: str = None):
+    def execute_lexical_only_query(self, query: str, company_id: str = None, limit: int = 20) -> list:
+        """
+        Lightweight PostgreSQL-only retrieval (FTS + ILIKE fallback) that requires zero PyTorch RAM.
+        """
+        fetch_limit = max(limit * 4, 30)
+        conn = psycopg2.connect(self.db_url)
+        cursor = conn.cursor()
+        rows = []
+        try:
+            clean_query = re.sub(r"[^\w\s]", " ", query).strip()
+            stop_words = {
+                "what", "where", "when", "how", "who", "which", "why", "the", "and", "for",
+                "are", "was", "were", "with", "about", "this", "that", "from", "have", "has",
+                "include", "identify", "explain", "company", "document", "given", "pdf", "my"
+            }
+            words = [w.strip() for w in clean_query.lower().split() if len(w.strip()) > 2 and w.strip() not in stop_words]
+            expanded = expand_query_keywords(query)
+            keywords = list(dict.fromkeys(words + expanded))
+
+            if keywords:
+                tsquery_str = " | ".join(keywords)
+                if company_id:
+                    fts_sql = """
+                        SELECT id, payload, ts_rank_cd(
+                            to_tsvector('english',
+                                coalesce(payload->>'text', '') || ' ' ||
+                                coalesce(payload->>'heading', '') || ' ' ||
+                                coalesce(payload->>'section_heading', '')
+                            ),
+                            to_tsquery('english', %s)
+                        ) AS rank
+                        FROM chunks
+                        WHERE company_id = %s
+                          AND to_tsvector('english',
+                            coalesce(payload->>'text', '') || ' ' ||
+                            coalesce(payload->>'heading', '') || ' ' ||
+                            coalesce(payload->>'section_heading', '')
+                          ) @@ to_tsquery('english', %s)
+                        ORDER BY rank DESC
+                        LIMIT %s;
+                    """
+                    cursor.execute(fts_sql, (tsquery_str, company_id, tsquery_str, fetch_limit))
+                else:
+                    fts_sql = """
+                        SELECT id, payload, ts_rank_cd(
+                            to_tsvector('english',
+                                coalesce(payload->>'text', '') || ' ' ||
+                                coalesce(payload->>'heading', '') || ' ' ||
+                                coalesce(payload->>'section_heading', '')
+                            ),
+                            to_tsquery('english', %s)
+                        ) AS rank
+                        FROM chunks
+                        WHERE to_tsvector('english',
+                            coalesce(payload->>'text', '') || ' ' ||
+                            coalesce(payload->>'heading', '') || ' ' ||
+                            coalesce(payload->>'section_heading', '')
+                          ) @@ to_tsquery('english', %s)
+                        ORDER BY rank DESC
+                        LIMIT %s;
+                    """
+                    cursor.execute(fts_sql, (tsquery_str, tsquery_str, fetch_limit))
+                rows = cursor.fetchall()
+
+            # Fallback to ILIKE if FTS returned nothing (e.g. exact symbols, acronyms, or short docs)
+            if not rows:
+                like_terms = keywords[:5] if keywords else [clean_query.lower()]
+                like_clauses = " OR ".join(["coalesce(payload->>'text', '') ILIKE %s" for _ in like_terms if _])
+                params = [f"%{t}%" for t in like_terms if t]
+                if like_clauses:
+                    if company_id:
+                        sql = f"SELECT id, payload, 0.5 AS rank FROM chunks WHERE company_id = %s AND ({like_clauses}) LIMIT %s;"
+                        cursor.execute(sql, [company_id] + params + [limit])
+                    else:
+                        sql = f"SELECT id, payload, 0.5 AS rank FROM chunks WHERE ({like_clauses}) LIMIT %s;"
+                        cursor.execute(sql, params + [limit])
+                    rows = cursor.fetchall()
+
+            # If still empty and scoped to a single document/company, return top chunks of that document
+            if not rows and company_id:
+                cursor.execute(
+                    "SELECT id, payload, 0.4 AS rank FROM chunks WHERE company_id = %s ORDER BY id ASC LIMIT %s;",
+                    (company_id, limit),
+                )
+                rows = cursor.fetchall()
+        finally:
+            cursor.close()
+            conn.close()
+
+        evidence_list = []
+        for chunk_id, payload_data, rank in rows:
+            payload = payload_data if isinstance(payload_data, dict) else json.loads(payload_data)
+            company = payload.get("company_name") or payload.get("company_id") or "Unknown Company"
+            filename = payload.get("filename")
+            document = filename or payload.get("document_type") or payload.get("doc_type") or "Financial Document"
+            text_body = payload.get("text") or payload.get("page_content") or ""
+            source_type = self._normalize_content_type(payload, text_body=text_body)
+            page = payload.get("page_number") or payload.get("page") or 0
+            friendly_company = company.replace("_", " ").title() if isinstance(company, str) else str(company)
+            friendly_document = filename if filename else (document.replace("_", " ").title() if isinstance(document, str) else str(document))
+            raw_rank = float(rank) if rank is not None else 0.0
+            base_score = raw_rank / (raw_rank + 0.5) if raw_rank > 0 else 0.40
+
+            # Boost by fraction of query keywords matched and exact heading/phrase hits
+            text_lower = text_body.lower()
+            heading_lower = str(payload.get("section_heading") or payload.get("heading") or "").lower()
+            kw_hits = sum(1 for kw in words if kw in text_lower) if words else 0
+            kw_ratio = (kw_hits / len(words)) if words else 0.0
+            heading_hits = sum(1 for kw in words if kw in heading_lower) if words else 0
+            phrase = " ".join(words)
+            phrase_boost = 0.25 if (len(words) >= 2 and phrase in text_lower) else 0.0
+            heading_boost = 0.15 * (heading_hits / len(words)) if words else 0.0
+            score = min(0.99, max(0.35, 0.55 * base_score + 0.35 * kw_ratio + phrase_boost + heading_boost))
+
+            ev = Evidence(
+                company=friendly_company,
+                document=friendly_document,
+                source_type=source_type,
+                report_year=2026,
+                page=int(page),
+                chunk_id=chunk_id,
+                text=text_body,
+                embedding=[],
+                retrieval_score=score,
+            )
+            ev.content_type = source_type
+            ev.topic = payload.get("topic") or payload.get("section_heading") or "general"
+            ev.db_company_id = payload.get("company_id") or company_id
+            ev.doc_id = payload.get("doc_id") or payload.get("document_id")
+            ev.chunk_index = payload.get("chunk_index")
+            ev.section = payload.get("section") or payload.get("heading") or payload.get("section_heading") or ""
+            evidence_list.append(ev)
+
+        evidence_list.sort(key=lambda x: x.retrieval_score or 0.0, reverse=True)
+        return evidence_list[:limit]
+
+    def search(self, query: str, top_k: int = 20, initial_fetch: int = 80, threshold: float = 0.50, company_id: str = None, low_memory: bool = False):
+
+        if low_memory:
+            print("Running in Low-Memory Mode (PostgreSQL FTS + ILIKE, skipping PyTorch models)...")
+            if not company_id:
+                company_id = self.detect_company_id(query)
+            return self.execute_lexical_only_query(query, company_id=company_id, limit=top_k)
 
         # Calculate adaptive query-length threshold
         words = len(query.split())
@@ -607,17 +789,9 @@ class Retriever:
         # If decomposed_evidence is None, perform standard single-query vector search:
         print("Query is simple. Performing standard vector search...")
         
-        # Convert user query into embedding
-        print("Loading Embedding Model...")
-        embedding_model = SentenceTransformer(EMBEDDING_MODEL, local_files_only=True)
-
+        # Convert user query into embedding (reuse cached model to avoid Windows pagefile exhaustion)
+        embedding_model = self._get_embedding_model()
         query_embedding = embedding_model.encode(query).tolist()
-
-        del embedding_model
-        gc.collect()
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
         # Execute production-grade modular hybrid query
         rows = self.execute_hybrid_query(query, company_id, query_embedding, limit=initial_fetch)
@@ -630,9 +804,10 @@ class Retriever:
         for chunk_id, payload, similarity, emb_vector in rows_to_process:
 
             # Dynamic field mapping
-            company = payload.get("company_name") or payload.get("company_id") or "Ather Energy"
-            document = payload.get("document_type") or payload.get("doc_type") or "Investor Presentation"
-            source_type = payload.get("chunk_type") or payload.get("source_type") or "unknown"
+            company = payload.get("company_name") or payload.get("company_id") or "Unknown Company"
+            filename = payload.get("filename")
+            document = filename or payload.get("document_type") or payload.get("doc_type") or "Financial Document"
+            source_type = self._normalize_content_type(payload, text_body=payload.get("text") or payload.get("page_content") or "")
             page = payload.get("page_number") or payload.get("page") or 0
             text_body = payload.get("text") or payload.get("page_content") or ""
             
@@ -642,7 +817,7 @@ class Retriever:
 
             # Clean formatting for ID strings
             friendly_company = company.replace("_", " ").title() if isinstance(company, str) else str(company)
-            friendly_document = document.replace("_", " ").title() if isinstance(document, str) else str(document)
+            friendly_document = filename if filename else (document.replace("_", " ").title() if isinstance(document, str) else str(document))
 
             evidence = Evidence(
                 company=friendly_company,
@@ -655,6 +830,7 @@ class Retriever:
                 embedding=emb_vector,
                 retrieval_score=similarity
             )
+            evidence.content_type = source_type
             evidence.topic = topic
             evidence.document_scope = document_scope
             evidence.db_company_id = payload.get("company_id") or company_id
@@ -674,18 +850,15 @@ class Retriever:
         pairs = [[query, ev.text] for ev in evidence_list]
         
         import time
-        # Load CrossEncoder locally
         t_r0 = time.time()
-        reranker_model = CrossEncoder(RERANKER_MODEL)
-        rerank_scores = reranker_model.predict(pairs, activation_fn=lambda x: x)
+        try:
+            reranker_model = self._get_reranker_model()
+            rerank_scores = reranker_model.predict(pairs, activation_fn=lambda x: x)
+        except OSError as e:
+            print(f"[WARNING] CrossEncoder failed ({e}). Falling back to hybrid retrieval scores.")
+            rerank_scores = [ev.retrieval_score * 2.0 for ev in evidence_list]
         t_r1 = time.time()
         self.last_query_diagnostics["reranking_latency"] = t_r1 - t_r0
-        
-        # Delete CrossEncoder & clean memory immediately after prediction
-        del reranker_model
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
         # Convert to float list and apply intent-based boost + temperature sigmoid
         raw_scores = [float(s) for s in rerank_scores]
@@ -758,8 +931,8 @@ class Retriever:
                     if not any(k in query.lower() for k in ["accounting", "notes", "policies", "basis of preparation", "compliance"]):
                         boosted_score -= 4.5
 
-            # Penalize known cover/disclaimer/signature noise pages
-            if ev.page in {1, 2, 20} or "disclaimer" in ev.text.lower() or "puja aggarwal" in ev.text.lower():
+            # Penalize known disclaimer/signature noise pages
+            if "disclaimer" in ev.text.lower() or "puja aggarwal" in ev.text.lower():
                 boosted_score -= 3.0
 
             try:
@@ -800,10 +973,7 @@ class Retriever:
         # PASS 1: Coverage Satisfaction
         # Select the highest-scoring non-redundant chunks that satisfy uncovered requested themes
         needs_model = any(not getattr(ev, "embedding", None) for ev in filtered_evidence)
-        embedding_model = None
-        if needs_model:
-            print("Loading Embedding Model for redundancy checks...")
-            embedding_model = SentenceTransformer(EMBEDDING_MODEL, local_files_only=True)
+        embedding_model = self._get_embedding_model() if needs_model else None
         try:
             for ev, themes in evidence_with_themes:
                 if len(diverse_evidence) >= max_chunks:
@@ -914,11 +1084,7 @@ class Retriever:
                     seen_pages.add(page_key)
                     print(f"Pass 2: Selected page {ev.page} ({ev.document}) for additional context. Theme(s): {themes}")
         finally:
-            if embedding_model:
-                del embedding_model
-                gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            pass
 
         kept_evidence = diverse_evidence
 

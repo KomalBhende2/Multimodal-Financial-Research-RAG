@@ -58,17 +58,6 @@ class EvidenceValidator:
             if chunk_company and chunk_company != query_company:
                 errors.append(f"Company mismatch: query targets '{query_company}' but chunk references '{chunk_company}'.")
 
-        # 5. Check semantic term coverage (relevance validation)
-        # Extract meaningful terms from query to check text intersection
-        query_words = set(re.findall(r"\w+", query.lower()))
-        stop_words = {"what", "is", "are", "the", "and", "or", "for", "in", "of", "to", "at", "by", "on", "with", "about", "company"}
-        keywords = query_words - stop_words
-        
-        # We expect at least one query keyword (or company name token) in the chunk text
-        chunk_words = set(re.findall(r"\w+", ev.text.lower()) + re.findall(r"\w+", ev.company.lower()))
-        if keywords and not (keywords & chunk_words):
-            errors.append("Low relevance: no core query concepts/keywords found in the chunk content.")
-
         return {
             "is_valid": len(errors) == 0,
             "errors": errors,

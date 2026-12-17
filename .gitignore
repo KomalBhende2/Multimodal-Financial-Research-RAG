@@ -23,7 +23,7 @@ faiss_index/
 data/
 *.pdf
 
-# Output text dumps
+# Output text dumps & generated artifacts
 output.txt
 market.txt
 markeptpos.txt
@@ -31,3 +31,11 @@ raw.txt
 overview.txt
 output_revenue.txt
 output_utf8.txt
+terminal_output.txt
+sample.png
+ingestion (3).zip
+ingestion/output/
+extracted_output/
+scratch/
+reports/coverage_report_*.md
+reports/report_checkpoint.json
