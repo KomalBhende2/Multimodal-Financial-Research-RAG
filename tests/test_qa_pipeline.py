@@ -112,6 +112,7 @@ class TestQAPipeline(unittest.TestCase):
             text="FY2024 revenue was Rs. 1,250 Cr, up [[CALC: (1250 - 1000) / 1000 * 100]]% [Evidence 1]. Invalid [Evidence 5]."
         )
         synth.primary_model = mock_model
+        synth.secondary_model = mock_model
 
         ev = Evidence(
             company="Test Corp",
