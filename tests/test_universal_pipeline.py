@@ -21,6 +21,8 @@ class TestUniversalPipeline(unittest.TestCase):
         self.pdf_path = p
 
     def test_page_classifier(self):
+        if not self.pdf_path.exists():
+            self.skipTest("Sample PDF not present in data/documents/")
         doc = pymupdf.open(self.pdf_path)
         classifier = PageLayoutClassifier()
         
@@ -32,6 +34,8 @@ class TestUniversalPipeline(unittest.TestCase):
         doc.close()
 
     def test_spatial_engine_targets(self):
+        if not self.pdf_path.exists():
+            self.skipTest("Sample PDF not present in data/documents/")
         doc = pymupdf.open(self.pdf_path)
         engine = SpatialLayoutEngine()
         
@@ -75,6 +79,8 @@ class TestUniversalPipeline(unittest.TestCase):
         doc.close()
 
     def test_page_validator_recall(self):
+        if not self.pdf_path.exists():
+            self.skipTest("Sample PDF not present in data/documents/")
         doc = pymupdf.open(self.pdf_path)
         engine = SpatialLayoutEngine()
         validator = PageValidator()

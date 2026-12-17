@@ -118,6 +118,7 @@ class TestGeometricSolvers(unittest.TestCase):
         """
         Verify that irregular word point clouds are segmented into 3 distinct card clusters.
         """
+        np.random.seed(42)
         clusterer = DelaunayCardClusterer()
 
         # Generate 3 distinct card clusters centered at X=100, X=300, X=500
