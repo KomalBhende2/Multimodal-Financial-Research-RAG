@@ -110,3 +110,8 @@ urllib3==2.7.0
 websockets==16.1.1
 xlsxwriter==3.2.9
 rapidfuzz
+streamlit
+pymupdf
+pdfplumber
+google-generativeai
+pytesseract
