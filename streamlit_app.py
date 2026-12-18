@@ -32,7 +32,9 @@ DOCS_DIR.mkdir(parents=True, exist_ok=True)
 # ==============================================================================
 @st.cache_resource(show_spinner=False)
 def get_indexer() -> PostgresIndexer:
-    return PostgresIndexer()
+    indexer = PostgresIndexer()
+    indexer.ensure_schema()
+    return indexer
 
 
 @st.cache_resource(show_spinner=False)
